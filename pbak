@@ -124,7 +124,7 @@ def main():
     subprocess.run(
         [
             seven_zip, "a", str(archive), f"-p{password}", "-mx9",
-            "-xr!chdman", "-xr!__pycache__", str(source / "*"),
+            "-xr!chdman", "-xr!__pycache__", "-xr!.git", str(source / "*"),
         ],
         check=True,
     )
