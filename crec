@@ -1,0 +1,1714 @@
+#!/usr/bin/env python3
+"""
+Cross-platform context-aware credential manager for Windows and Termux.
+Auto-installs `cryptography` (and `micro` when editing via micro) on first run if missing.
+- Vault always resides at `<script_dir>/_<scriptbasename>/<scriptbasename>.txt`
+  (in the same folder as the script).
+- First line of each paragraph block automatically becomes the context name
+  (supports `context:name[001]`, `context:name`, or bare `name`).
+- Preserves multiline quoted values (like `note:"..."`) verbatim as they are.
+- Auto-appends [001], [002], [003] on duplicate context names.
+- Auto-sorts contexts, 3-digit indices, and keys whenever `crec.txt` changes.
+- Assigns a 3-digit selection index ([001], [002], ...) to every context for easy selection.
+- `crec s` colors matched substrings in red and prints the full context block.
+- Only `password` / `passwd` is treated as a hidden secret; all other keys are visible.
+- High-contrast ANSI coloring for every output element.
+Default script name: crec
+Syntax:
+  crec a  -> add a context (and optional key:value entries)
+  crec e  -> edit a context (by 3-digit index, name, or id; or open in `micro` editor)
+  crec i  -> import contexts from a .json file
+  crec l  -> list contexts (and optional entries)
+  crec s  -> interactively select a context and edit it in `micro`
+  crec s <query> -> search contexts, keys, and values (highlights matches in red + full context)
+  crec p  -> change the vault master password
+"""
+
+import argparse
+import base64
+import getpass
+import hashlib
+import importlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+
+SECRET_KEYS = {"password", "passwd"}
+
+
+# --- High-Contrast ANSI Coloring ---
+
+RESET = "\033[0m"
+C_ACTIVE = "\033[1;96m"     # Bold Bright Cyan
+C_CONTEXT = "\033[1;93m"    # Bold Bright Yellow
+C_KEY = "\033[1;95m"        # Bold Bright Magenta
+C_VALUE = "\033[1;97m"      # Bold Bright White
+C_SECRET = "\033[1;91m"     # Bold Bright Red
+C_MATCH = "\033[1;91m"      # Bold Bright Red for matched query substrings
+C_PICKER = "\033[1;92m"     # Bold Bright Green for 3-digit context selection numbers
+C_PATH = "\033[1;94m"       # Bold Bright Blue
+C_SUCCESS = "\033[1;92m"    # Bold Bright Green
+C_META = "\033[96m"         # Bright Cyan
+C_PROMPT = "\033[1;93m"     # Bold Bright Yellow
+C_ERROR = "\033[1;91m"      # Bold Bright Red
+
+
+def _supports_color(stream: Any) -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR") in {"1", "true", "TRUE", "yes", "YES"}:
+        return True
+    try:
+        return bool(stream is not None and hasattr(stream, "isatty") and stream.isatty())
+    except Exception:
+        return False
+
+
+def _enable_windows_vt() -> None:
+    if platform.system() != "Windows":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        for handle_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            handle = kernel32.GetStdHandle(handle_id)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+_enable_windows_vt()
+
+
+def colorize(text: str, style: str, stream: Any = None) -> str:
+    target_stream = stream if stream is not None else sys.stdout
+    if not _supports_color(target_stream) or not style:
+        return text
+    return f"{style}{text}{RESET}"
+
+
+def fmt_active(text: str, stream: Any = None) -> str:
+    return colorize(text, C_ACTIVE, stream)
+
+
+def fmt_context(text: str, stream: Any = None) -> str:
+    return colorize(text, C_CONTEXT, stream)
+
+
+def fmt_key(text: str, stream: Any = None) -> str:
+    return colorize(text, C_KEY, stream)
+
+
+def fmt_value(text: str, stream: Any = None) -> str:
+    return colorize(text, C_VALUE, stream)
+
+
+def fmt_secret(text: str, stream: Any = None) -> str:
+    return colorize(text, C_SECRET, stream)
+
+
+def fmt_match(text: str, stream: Any = None) -> str:
+    return colorize(text, C_MATCH, stream)
+
+
+def fmt_picker(text: str, stream: Any = None) -> str:
+    return colorize(text, C_PICKER, stream)
+
+
+def fmt_path(text: str | Path, stream: Any = None) -> str:
+    return colorize(str(text), C_PATH, stream)
+
+
+def fmt_success(text: str, stream: Any = None) -> str:
+    return colorize(text, C_SUCCESS, stream)
+
+
+def fmt_meta(text: str, stream: Any = None) -> str:
+    return colorize(text, C_META, stream)
+
+
+def fmt_prompt(text: str, stream: Any = None) -> str:
+    return colorize(text, C_PROMPT, stream)
+
+
+def fmt_error(text: str, stream: Any = None) -> str:
+    return colorize(text, C_ERROR, stream)
+
+
+def is_secret_key(key: str) -> bool:
+    return key.strip().lower() in SECRET_KEYS
+
+
+def is_termux() -> bool:
+    return (
+        "TERMUX_VERSION" in os.environ
+        or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+    )
+
+
+def _run_install_cmd(cmd: list[str]) -> bool:
+    print(f"{fmt_meta('Running:', sys.stderr)} {fmt_value(' '.join(cmd), sys.stderr)}", file=sys.stderr)
+    try:
+        proc = subprocess.run(cmd, check=False)
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def ensure_dependencies() -> None:
+    try:
+        import cryptography.fernet  # noqa: F401
+        import cryptography.hazmat.primitives.hashes  # noqa: F401
+        import cryptography.hazmat.primitives.kdf.pbkdf2  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    print(fmt_prompt("Dependency 'cryptography' not found. Attempting auto-install...", sys.stderr), file=sys.stderr)
+
+    installed = False
+
+    if is_termux():
+        if shutil.which("pkg"):
+            installed = _run_install_cmd(["pkg", "install", "-y", "python-cryptography"])
+        if not installed:
+            installed = _run_install_cmd([sys.executable, "-m", "pip", "install", "--break-system-packages", "cryptography"])
+        if not installed:
+            installed = _run_install_cmd([sys.executable, "-m", "pip", "install", "cryptography"])
+    else:
+        subprocess.run(
+            [sys.executable, "-m", "ensurepip", "--upgrade"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        installed = _run_install_cmd([sys.executable, "-m", "pip", "install", "cryptography"])
+        if not installed:
+            installed = _run_install_cmd([sys.executable, "-m", "pip", "install", "--user", "cryptography"])
+
+    importlib.invalidate_caches()
+
+    try:
+        import cryptography.fernet  # noqa: F401
+        import cryptography.hazmat.primitives.hashes  # noqa: F401
+        import cryptography.hazmat.primitives.kdf.pbkdf2  # noqa: F401
+        print(fmt_success("Successfully installed 'cryptography'.", sys.stderr), file=sys.stderr)
+    except ImportError as exc:
+        print(
+            fmt_error("Failed to auto-install 'cryptography'. Please install it manually:\n", sys.stderr)
+            + f"  {fmt_key('Termux :', sys.stderr)} {fmt_value('pkg install -y python-cryptography   (or pip install cryptography)', sys.stderr)}\n"
+            + f"  {fmt_key('Windows:', sys.stderr)} {fmt_value('python -m pip install cryptography', sys.stderr)}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+
+ensure_dependencies()
+
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+
+KDF_ITERATIONS = 480_000
+SALT_LEN = 16
+CONTEXT_HEADER_RE = re.compile(r"^context:(.+?)(?:\[(\d+)\])?$")
+CONTEXT_REF_RE = re.compile(r"^(.+?)(?:\[(\d+)\])?$")
+PICKER_INDEX_RE = re.compile(r"^\[?(\d{1,4})\]?$")
+
+
+def ensure_micro_installed() -> str:
+    micro_bin = shutil.which("micro")
+    if micro_bin:
+        return micro_bin
+
+    print(fmt_prompt("'micro' text editor not found. Attempting auto-install...", sys.stderr), file=sys.stderr)
+    installed = False
+
+    if is_termux():
+        if shutil.which("pkg"):
+            installed = _run_install_cmd(["pkg", "install", "-y", "micro"])
+    elif platform.system() == "Windows":
+        if shutil.which("winget"):
+            installed = _run_install_cmd([
+                "winget", "install", "--id", "zyedidia.micro", "-e",
+                "--accept-source-agreements", "--accept-package-agreements",
+            ])
+        if not installed and shutil.which("scoop"):
+            installed = _run_install_cmd(["scoop", "install", "micro"])
+        if not installed and shutil.which("choco"):
+            installed = _run_install_cmd(["choco", "install", "micro", "-y"])
+    else:
+        for mgr_cmd in (
+            ["brew", "install", "micro"],
+            ["apt-get", "update"],
+            ["sudo", "apt-get", "install", "-y", "micro"],
+        ):
+            if shutil.which(mgr_cmd[0]):
+                installed = _run_install_cmd(mgr_cmd)
+                if installed:
+                    break
+
+    micro_bin = shutil.which("micro")
+    if micro_bin:
+        print(fmt_success("Successfully installed 'micro'.", sys.stderr), file=sys.stderr)
+        return micro_bin
+
+    raise ValueError(
+        "Could not find or auto-install 'micro'. Please install 'micro' manually "
+        "(Termux: `pkg install micro`, Windows: `winget install zyedidia.micro` or `scoop install micro`)."
+    )
+
+
+def get_script_basename() -> str:
+    name = Path(sys.argv[0] or __file__).stem
+    return name or "crec"
+
+
+def get_script_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def find_git_root(start_dir: Path) -> Path | None:
+    if shutil.which("git"):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(start_dir), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            top = proc.stdout.strip()
+            if top:
+                return Path(top).resolve()
+        except subprocess.SubprocessError:
+            pass
+
+    for candidate in [start_dir, *start_dir.parents]:
+        if (candidate / ".git").exists():
+            return candidate.resolve()
+    return None
+
+
+def get_git_excludes_file(start_dir: Path) -> Path | None:
+    if not shutil.which("git"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(start_dir), "config", "--get", "core.excludesFile"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        raw_path = proc.stdout.strip()
+        if not raw_path:
+            return None
+        expanded = Path(os.path.expandvars(raw_path)).expanduser()
+        if not expanded.is_absolute():
+            expanded = (start_dir / expanded).resolve()
+        return expanded
+    except subprocess.SubprocessError:
+        return None
+
+
+def get_vault_paths(base_dir: Path | None = None) -> Tuple[Path, Path]:
+    root = (base_dir or get_script_dir()).resolve()
+    basename = get_script_basename()
+    vault_dir = root / f"_{basename}"
+    vault_file = vault_dir / f"{basename}.txt"
+    return vault_dir, vault_file
+
+
+def _state_marker_file(vault_file: Path) -> Path:
+    return vault_file.parent / f".{vault_file.stem}.hash"
+
+
+def _file_sha256(path: Path) -> str:
+    if not path.exists():
+        return ""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_relative_ignore_pattern(gitignore_path: Path, vault_file: Path) -> str:
+    resolved_target = vault_file.resolve()
+    resolved_start = gitignore_path.resolve().parent
+    try:
+        rel = os.path.relpath(resolved_target, start=resolved_start)
+        posix_rel = rel.replace("\\", "/")
+        if posix_rel.startswith("./"):
+            posix_rel = posix_rel[2:]
+        return posix_rel
+    except ValueError:
+        return resolved_target.as_posix()
+
+
+def get_gitignore_targets(cwd_root: Path, vault_file: Path) -> List[Tuple[Path, str]]:
+    script_dir = get_script_dir()
+    git_root = find_git_root(cwd_root) or find_git_root(script_dir)
+    excludes_file = get_git_excludes_file(cwd_root)
+
+    candidate_files: List[Path] = [
+        script_dir / ".gitignore",
+        cwd_root / ".gitignore",
+    ]
+    if git_root is not None:
+        candidate_files.append(git_root / ".gitignore")
+    if excludes_file is not None:
+        candidate_files.append(excludes_file)
+    candidate_files.append(Path.home().resolve() / ".gitignore")
+
+    targets: List[Tuple[Path, str]] = []
+    seen: set[Path] = set()
+
+    for gi_path in candidate_files:
+        resolved = gi_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        pattern = compute_relative_ignore_pattern(resolved, vault_file)
+        targets.append((resolved, pattern))
+
+    return targets
+
+
+def append_pattern_if_missing(gitignore_path: Path, pattern: str) -> None:
+    normalized = pattern.replace("\\", "/").strip()
+    if not normalized:
+        return
+
+    gitignore_path.parent.mkdir(parents=True, exist_ok=True)
+
+    raw_text = ""
+    if gitignore_path.exists():
+        raw_text = gitignore_path.read_text(encoding="utf-8")
+        for line in raw_text.splitlines():
+            cleaned = line.strip().replace("\\", "/")
+            if cleaned in {normalized, f"/{normalized}"}:
+                return
+
+    needs_leading_newline = bool(raw_text) and not raw_text.endswith(("\n", "\r"))
+    prefix = "\n" if needs_leading_newline else ""
+    with gitignore_path.open("a", encoding="utf-8") as f:
+        f.write(f"{prefix}{normalized}\n")
+
+
+def ensure_gitignore_targets(cwd_root: Path, vault_file: Path) -> None:
+    for gi_path, pattern in get_gitignore_targets(cwd_root, vault_file):
+        is_primary = gi_path in {
+            (get_script_dir() / ".gitignore").resolve(),
+            (cwd_root / ".gitignore").resolve(),
+        }
+        if is_primary or gi_path.exists():
+            append_pattern_if_missing(gi_path, pattern)
+
+
+# --- Duplicate Context Indexing, Auto-Sorting & Store Model ---
+
+
+def split_context_name(raw_ctx: str) -> Tuple[str, str | None]:
+    m = CONTEXT_REF_RE.match(raw_ctx.strip())
+    if not m:
+        return raw_ctx.strip(), None
+    base_name = m.group(1).strip()
+    idx_digits = m.group(2)
+    if idx_digits is not None:
+        return base_name, f"{int(idx_digits):03d}"
+    return base_name, None
+
+
+def format_record_id(name: str, index: str) -> str:
+    return f"{name}[{int(index):03d}]"
+
+
+def format_picker_num(num: int) -> str:
+    return f"{num:03d}"
+
+
+def assign_indexed_context_names(raw_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    used_indices_by_name: Dict[str, set[int]] = {}
+    prepared: List[Dict[str, Any]] = []
+
+    for rec in raw_records:
+        base = str(rec["name"]).strip()
+        explicit_idx = rec.get("index")
+        used = used_indices_by_name.setdefault(base, set())
+        chosen_num: int | None = None
+
+        if explicit_idx is not None:
+            try:
+                num = int(str(explicit_idx))
+                if num > 0 and num not in used:
+                    chosen_num = num
+                    used.add(num)
+            except ValueError:
+                pass
+
+        prepared.append({
+            "name": base,
+            "entries": dict(rec.get("entries") or {}),
+            "_num": chosen_num,
+        })
+
+    next_candidate: Dict[str, int] = {}
+    finalized: List[Dict[str, Any]] = []
+
+    for item in prepared:
+        base = item["name"]
+        used = used_indices_by_name.setdefault(base, set())
+        num = item["_num"]
+
+        if num is None:
+            cand = next_candidate.get(base, 1)
+            while cand in used:
+                cand += 1
+            num = cand
+            used.add(num)
+            next_candidate[base] = cand + 1
+
+        idx_str = f"{num:03d}"
+        finalized.append({
+            "name": base,
+            "index": idx_str,
+            "id": format_record_id(base, idx_str),
+            "entries": item["entries"],
+        })
+
+    return finalized
+
+
+def sort_store(data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Sorts contexts alphabetically by base name, re-indexes duplicate context
+    names sequentially as [001], [002], [003], assigns a 3-digit selection
+    number (`num`: "001", "002", ...) to each context in order, and sorts
+    keys alphabetically within each context.
+    """
+    records: List[Dict[str, Any]] = list(data.get("records") or [])
+    active_id = data.get("active")
+
+    def _ctx_sort_key(rec: Dict[str, Any]) -> Tuple[str, str, int]:
+        base = str(rec.get("name") or "")
+        try:
+            idx_num = int(str(rec.get("index") or "0"))
+        except ValueError:
+            idx_num = 0
+        return (base.lower(), base, idx_num)
+
+    ordered = sorted(records, key=_ctx_sort_key)
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in ordered:
+        base = str(rec["name"]).strip()
+        grouped.setdefault(base, []).append(rec)
+
+    sorted_records: List[Dict[str, Any]] = []
+    old_to_new_id: Dict[str, str] = {}
+    picker_counter = 0
+
+    for base in sorted(grouped.keys(), key=lambda s: (s.lower(), s)):
+        group = grouped[base]
+        for seq_idx, rec in enumerate(group, start=1):
+            picker_counter += 1
+            old_id = str(rec.get("id") or format_record_id(base, f"{seq_idx:03d}"))
+            new_idx = f"{seq_idx:03d}"
+            new_id = format_record_id(base, new_idx)
+            old_to_new_id[old_id] = new_id
+
+            raw_entries: Dict[str, Any] = rec.get("entries") or {}
+            sorted_entries: Dict[str, str] = {
+                str(k): str(raw_entries[k])
+                for k in sorted(raw_entries.keys(), key=lambda k: (str(k).lower(), str(k)))
+            }
+
+            sorted_records.append({
+                "num": format_picker_num(picker_counter),
+                "name": base,
+                "index": new_idx,
+                "id": new_id,
+                "entries": sorted_entries,
+            })
+
+    valid_ids = {r["id"] for r in sorted_records}
+    resolved_active: str | None = None
+    if isinstance(active_id, str) and active_id.strip():
+        cand = old_to_new_id.get(active_id.strip(), active_id.strip())
+        if cand in valid_ids:
+            resolved_active = cand
+        else:
+            base, _ = split_context_name(active_id.strip())
+            for r in sorted_records:
+                if r["name"] == base:
+                    resolved_active = r["id"]
+                    break
+
+    return {
+        "active": resolved_active,
+        "records": sorted_records,
+    }
+
+
+def next_available_index(records: List[Dict[str, Any]], base_name: str) -> str:
+    used: set[int] = set()
+    for rec in records:
+        if rec["name"] == base_name:
+            try:
+                used.add(int(rec["index"]))
+            except (KeyError, ValueError):
+                pass
+    cand = 1
+    while cand in used:
+        cand += 1
+    return f"{cand:03d}"
+
+
+def empty_store() -> Dict[str, Any]:
+    return {"active": None, "records": []}
+
+
+def normalize_store(data: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        return empty_store()
+
+    active = data.get("active")
+    raw_records: List[Dict[str, Any]] = []
+
+    if isinstance(data.get("records"), list):
+        for r in data["records"]:
+            if not isinstance(r, dict):
+                continue
+            raw_id = str(r.get("id") or r.get("name") or "").strip()
+            if not raw_id:
+                continue
+            base, idx = split_context_name(raw_id)
+            if r.get("index") is not None:
+                try:
+                    idx = f"{int(str(r['index'])):03d}"
+                except ValueError:
+                    pass
+            raw_records.append({
+                "name": base,
+                "index": idx,
+                "entries": r.get("entries") if isinstance(r.get("entries"), dict) else {},
+            })
+    elif isinstance(data.get("contexts"), dict):
+        for raw_ctx, entries in data["contexts"].items():
+            base, idx = split_context_name(str(raw_ctx))
+            raw_records.append({
+                "name": base,
+                "index": idx,
+                "entries": entries if isinstance(entries, dict) else {},
+            })
+
+    records = assign_indexed_context_names(raw_records)
+    valid_ids = {r["id"] for r in records}
+
+    resolved_active: str | None = None
+    if isinstance(active, str) and active.strip():
+        cand = active.strip()
+        if cand in valid_ids:
+            resolved_active = cand
+        else:
+            for r in records:
+                if r["name"] == cand:
+                    resolved_active = r["id"]
+                    break
+
+    return sort_store({
+        "active": resolved_active,
+        "records": records,
+    })
+
+
+def find_record(records: List[Dict[str, Any]], query_ctx: str) -> Dict[str, Any] | None:
+    target = query_ctx.strip()
+    if not target:
+        return None
+
+    # Allow selecting by 3-digit context picker number (e.g. "001", "1", "[001]")
+    picker_match = PICKER_INDEX_RE.match(target)
+    if picker_match:
+        wanted_num = format_picker_num(int(picker_match.group(1)))
+        for idx_pos, rec in enumerate(records, start=1):
+            rec_num = str(rec.get("num") or format_picker_num(idx_pos))
+            if format_picker_num(int(rec_num)) == wanted_num:
+                return rec
+
+    for rec in records:
+        if rec["id"] == target:
+            return rec
+    base, idx = split_context_name(target)
+    if idx is not None:
+        formatted = format_record_id(base, idx)
+        for rec in records:
+            if rec["id"] == formatted:
+                return rec
+    for rec in records:
+        if rec["name"] == base:
+            return rec
+    return None
+
+
+def resolve_active_record(data: Dict[str, Any], explicit_ctx: str | None) -> Dict[str, Any] | None:
+    records = data.get("records", [])
+    if explicit_ctx:
+        return find_record(records, explicit_ctx)
+    active_id = data.get("active")
+    if active_id:
+        return find_record(records, active_id)
+    return None
+
+
+# --- JSON Import Parser ---
+
+
+def _stringify_json_value(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False, indent=2)
+    return str(val)
+
+
+def parse_json_import(raw_json: str) -> List[Tuple[str, str | None, Dict[str, str]]]:
+    """
+    Parses JSON objects like:
+    {
+        "360eyes.pro": {
+            "context": "360eyes.pro",
+            "email": "hisehuchuk@gmail.com",
+            ...
+        }
+    }
+    Returns a list of (base_context_name, explicit_index_or_none, entries_dict).
+    """
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON file: {exc}") from exc
+
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("JSON root must be a non-empty object mapping context names to entry objects.")
+
+    imported_items: List[Tuple[str, str | None, Dict[str, str]]] = []
+
+    for outer_key, body in payload.items():
+        if not isinstance(body, dict):
+            raise ValueError(f"Value for '{outer_key}' must be a JSON object of key/value pairs.")
+
+        raw_ctx = body.get("context")
+        chosen_ctx = str(raw_ctx).strip() if raw_ctx is not None and str(raw_ctx).strip() else str(outer_key).strip()
+        if not chosen_ctx:
+            raise ValueError(f"Empty context name for entry '{outer_key}'.")
+
+        base_name, explicit_idx = split_context_name(chosen_ctx)
+        if not base_name:
+            raise ValueError(f"Invalid context name '{chosen_ctx}'.")
+
+        entries: Dict[str, str] = {}
+        for k, v in body.items():
+            key_str = str(k).strip()
+            if not key_str or key_str == "context":
+                continue
+            entries[key_str] = _stringify_json_value(v)
+
+        imported_items.append((base_name, explicit_idx, entries))
+
+    return imported_items
+
+
+# --- Custom Paragraph-Block .txt Format Serializer & Parser ---
+
+
+def _needs_multiline_quotes(val: str) -> bool:
+    return "\n" in val or "\r" in val
+
+
+def _format_value(val: str) -> str:
+    """
+    Formats a value for `crec.txt`. Any multiline value (including `note`)
+    is encased in double quotes `"..."` preserving its exact lines and newlines.
+    """
+    text = str(val).replace("\r\n", "\n").replace("\r", "\n")
+    if _needs_multiline_quotes(text):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def format_vault_txt(data: Dict[str, Any]) -> str:
+    sorted_data = sort_store(normalize_store(data))
+    records: List[Dict[str, Any]] = sorted_data.get("records", [])
+    active = sorted_data.get("active")
+    lines: List[str] = []
+
+    if active:
+        lines.append(f"# active:{active}")
+
+    for rec in records:
+        if lines:
+            lines.append("")
+        lines.append(f"context:{rec['id']}")
+        entries: Dict[str, str] = rec.get("entries") or {}
+        for k, v in entries.items():
+            lines.append(f"{k}:{_format_value(str(v))}")
+
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _read_quoted_value(text: str, start_quote_idx: int) -> Tuple[str, int]:
+    """
+    Reads a double-quoted value starting at `start_quote_idx` verbatim,
+    preserving internal blank lines, spaces, and trailing newlines before the
+    closing double quote.
+    """
+    i = start_quote_idx + 1
+    buf: List[str] = []
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in {'"', "\\"}:
+                buf.append(nxt)
+                i += 2
+                continue
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(buf), i + 1
+        buf.append(ch)
+        i += 1
+
+    raise ValueError("Unterminated quoted multiline value starting with '\"'.")
+
+
+def _extract_first_line_context(stripped_line: str) -> Tuple[str, str | None] | None:
+    header_match = CONTEXT_HEADER_RE.match(stripped_line)
+    if header_match:
+        ctx_name = header_match.group(1).strip()
+        idx_digits = header_match.group(2)
+        if not ctx_name:
+            raise ValueError(f"Empty context name in header: '{stripped_line}'")
+        idx_str = f"{int(idx_digits):03d}" if idx_digits is not None else None
+        return ctx_name, idx_str
+
+    if ":" not in stripped_line:
+        base, idx = split_context_name(stripped_line)
+        if not base:
+            raise ValueError(f"Empty context name in block header: '{stripped_line}'")
+        return base, idx
+
+    key_part, val_part = stripped_line.split(":", 1)
+    if key_part.strip() and val_part.strip() == "" and "." not in key_part:
+        return None
+    if key_part.strip() and val_part.strip() != "":
+        return None
+
+    base, idx = split_context_name(stripped_line)
+    return base, idx
+
+
+def parse_vault_txt(raw_text: str) -> Dict[str, Any]:
+    """
+    Parses paragraph blocks separated by blank lines.
+    Each first non-blank line in a paragraph block automatically becomes the context
+    name (e.g. `context:gmail.com[001]`, `context:gmail.com`, or `csz.bak.codes`).
+    Preserves `key:value` and double-quoted multiline values (`note:"..."`) as-is.
+    """
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return empty_store()
+
+    active: str | None = None
+    raw_records: List[Dict[str, Any]] = []
+    current_rec: Dict[str, Any] | None = None
+    at_block_start = True
+
+    n = len(normalized)
+    pos = 0
+
+    while pos < n:
+        line_end = normalized.find("\n", pos)
+        if line_end == -1:
+            line_end = n
+        line = normalized[pos:line_end]
+        next_pos = line_end + 1 if line_end < n else n
+
+        stripped = line.strip()
+        if not stripped:
+            current_rec = None
+            at_block_start = True
+            pos = next_pos
+            continue
+
+        if stripped.startswith("#"):
+            if stripped.startswith("# active:"):
+                val = stripped.split(":", 1)[1].strip()
+                active = val or None
+            pos = next_pos
+            continue
+
+        if at_block_start:
+            first_ctx = _extract_first_line_context(stripped)
+            if first_ctx is not None:
+                ctx_name, idx_str = first_ctx
+                current_rec = {
+                    "name": ctx_name,
+                    "index": idx_str,
+                    "entries": {},
+                }
+                raw_records.append(current_rec)
+                at_block_start = False
+                pos = next_pos
+                continue
+            if current_rec is None:
+                current_rec = {
+                    "name": "default",
+                    "index": None,
+                    "entries": {},
+                }
+                raw_records.append(current_rec)
+            at_block_start = False
+
+        if ":" not in line:
+            raise ValueError(f"Expected 'key:value' line inside context block, got: '{line}'")
+
+        key_part, val_part = line.split(":", 1)
+        key = key_part.strip()
+        if not key:
+            raise ValueError(f"Empty key in line: '{line}'")
+
+        lstrip_val = val_part.lstrip(" ")
+        if lstrip_val.startswith('"'):
+            quote_offset_in_line = len(val_part) - len(lstrip_val)
+            abs_quote_idx = pos + len(key_part) + 1 + quote_offset_in_line
+            unquoted, after_quote_idx = _read_quoted_value(normalized, abs_quote_idx)
+
+            while after_quote_idx < n and normalized[after_quote_idx] in {" ", "\t"}:
+                after_quote_idx += 1
+            if after_quote_idx < n and normalized[after_quote_idx] == "\n":
+                after_quote_idx += 1
+
+            current_rec["entries"][key] = unquoted
+            pos = after_quote_idx
+        else:
+            current_rec["entries"][key] = val_part
+            pos = next_pos
+
+    return normalize_store({
+        "active": active,
+        "records": raw_records,
+    })
+
+
+def derive_key(master_password: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=KDF_ITERATIONS,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(master_password.encode("utf-8")))
+
+
+def _encrypt_payload_bytes(plaintext_bytes: bytes, master_password: str) -> bytes:
+    salt = os.urandom(SALT_LEN)
+    key = derive_key(master_password, salt)
+    fernet = Fernet(key)
+    return salt + fernet.encrypt(plaintext_bytes)
+
+
+def _write_vault_file_atomic(vault_file: Path, encrypted_bytes: bytes) -> None:
+    vault_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(vault_file.parent), prefix=".tmp_vault_")
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(encrypted_bytes)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, vault_file)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    if platform.system() != "Windows":
+        try:
+            os.chmod(vault_file, 0o600)
+        except OSError:
+            pass
+
+    marker = _state_marker_file(vault_file)
+    try:
+        marker.write_text(_file_sha256(vault_file), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_vault(master_password: str, vault_file: Path) -> Dict[str, Any]:
+    if not vault_file.exists():
+        return empty_store()
+
+    raw = vault_file.read_bytes()
+    if not raw:
+        return empty_store()
+
+    if len(raw) <= SALT_LEN:
+        raise ValueError("Vault file appears corrupted or truncated.")
+
+    salt = raw[:SALT_LEN]
+    ciphertext = raw[SALT_LEN:]
+    key = derive_key(master_password, salt)
+    fernet = Fernet(key)
+
+    try:
+        plaintext = fernet.decrypt(ciphertext).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("Invalid master password or corrupted vault.") from exc
+
+    stripped = plaintext.lstrip()
+    if stripped.startswith("{"):
+        parsed = normalize_store(json.loads(plaintext))
+    else:
+        parsed = parse_vault_txt(plaintext)
+
+    sorted_data = sort_store(parsed)
+    canonical_txt = format_vault_txt(sorted_data)
+
+    current_hash = _file_sha256(vault_file)
+    marker = _state_marker_file(vault_file)
+    last_seen_hash = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
+
+    if plaintext != canonical_txt or (current_hash and current_hash != last_seen_hash):
+        encrypted = _encrypt_payload_bytes(canonical_txt.encode("utf-8"), master_password)
+        _write_vault_file_atomic(vault_file, encrypted)
+
+    return sorted_data
+
+
+def save_vault(data: Dict[str, Any], master_password: str, base_dir: Path | None = None) -> Path:
+    root = (base_dir or get_script_dir()).resolve()
+    vault_dir, vault_file = get_vault_paths(root)
+
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    ensure_gitignore_targets(root, vault_file)
+
+    sorted_data = sort_store(normalize_store(data))
+    payload = format_vault_txt(sorted_data).encode("utf-8")
+    encrypted = _encrypt_payload_bytes(payload, master_password)
+    _write_vault_file_atomic(vault_file, encrypted)
+
+    return vault_file
+
+
+def edit_vault_in_micro(data: Dict[str, Any], master_password: str, vault_file: Path) -> Path:
+    micro_bin = ensure_micro_installed()
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="crec_micro_"))
+    editable_txt = tmp_dir / f"{vault_file.stem}_edit.txt"
+
+    try:
+        before_txt = format_vault_txt(data)
+        editable_txt.write_text(before_txt, encoding="utf-8")
+        proc = subprocess.run([micro_bin, str(editable_txt)], check=False)
+        if proc.returncode != 0:
+            raise ValueError(f"'micro' exited with status {proc.returncode}.")
+
+        edited_text = editable_txt.read_text(encoding="utf-8")
+        if not edited_text.strip():
+            raise ValueError("Edited content is empty. Aborting save to protect vault.")
+
+        parsed = parse_vault_txt(edited_text)
+        return save_vault(sort_store(parsed), master_password)
+    finally:
+        if editable_txt.exists():
+            try:
+                editable_txt.unlink()
+            except OSError:
+                pass
+
+
+def edit_record_in_micro(data: Dict[str, Any], master_password: str, vault_file: Path, record: Dict[str, Any]) -> Path:
+    """Edit one context in micro, then merge the parsed result into the vault."""
+    micro_bin = ensure_micro_installed()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="crec_micro_context_"))
+    editable_txt = tmp_dir / f"{vault_file.stem}_context_edit.txt"
+
+    try:
+        editable_txt.write_text(
+            format_vault_txt({"active": None, "records": [record]}),
+            encoding="utf-8",
+        )
+        proc = subprocess.run([micro_bin, str(editable_txt)], check=False)
+        if proc.returncode != 0:
+            raise ValueError(f"'micro' exited with status {proc.returncode}.")
+
+        edited_text = editable_txt.read_text(encoding="utf-8")
+        if not edited_text.strip():
+            raise ValueError("Edited context is empty. Aborting save to protect vault.")
+        edited = parse_vault_txt(edited_text)
+        edited_records = edited.get("records", [])
+        if len(edited_records) != 1:
+            raise ValueError("The editor must contain exactly one context block.")
+
+        record_pos = data["records"].index(record)
+        data["records"][record_pos] = edited_records[0]
+        data["records"] = assign_indexed_context_names(data["records"])
+        return save_vault(data, master_password)
+    finally:
+        if editable_txt.exists():
+            try:
+                editable_txt.unlink()
+            except OSError:
+                pass
+        if tmp_dir.exists():
+            try:
+                tmp_dir.rmdir()
+            except OSError:
+                pass
+
+
+def parse_kv_pairs(pairs: List[str]) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    for item in pairs:
+        sep = ":" if ":" in item and ("=" not in item or item.index(":") < item.index("=")) else "="
+        if sep not in item:
+            raise ValueError(f"Invalid key=value or key:value pair '{item}'.")
+        key, val = item.split(sep, 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Key cannot be empty in '{item}'.")
+        result[key] = val
+    return result
+
+
+def _prompt_multiline_value(prompt_label: str) -> str:
+    print(f"  {fmt_prompt(prompt_label)} {fmt_meta('(end with a single line containing `.`)')}:")
+    lines: List[str] = []
+    while True:
+        line = input(f"  {fmt_active('|')} ")
+        if line == ".":
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _prompt_key_value(key_name: str, context_label: str | None = None) -> str:
+    colored_key = fmt_key(key_name)
+    colored_ctx = f" in {fmt_context(context_label)}" if context_label else ""
+    if key_name.lower() in {"notes", "note", "multiline", "multi"}:
+        return _prompt_multiline_value(f"Multiline value for '{colored_key}'{colored_ctx}")
+    if is_secret_key(key_name):
+        return getpass.getpass(f"  {fmt_prompt('Value')} for '{colored_key}'{colored_ctx}: ")
+    return input(f"  {fmt_prompt('Value')} for '{colored_key}'{colored_ctx}: ")
+
+
+def _highlight_text(text: str, query: str, case_sensitive: bool, base_style: str, stream: Any = None) -> str:
+    """
+    Renders `text` in `base_style`, coloring every matched occurrence of `query`
+    in bright red (`fmt_match`).
+    """
+    if not query:
+        return colorize(text, base_style, stream)
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pattern = re.compile(re.escape(query), flags)
+    parts: List[str] = []
+    last_end = 0
+
+    for m in pattern.finditer(text):
+        start, end = m.span()
+        if start > last_end:
+            parts.append(colorize(text[last_end:start], base_style, stream))
+        parts.append(fmt_match(text[start:end], stream))
+        last_end = end
+
+    if last_end < len(text):
+        parts.append(colorize(text[last_end:], base_style, stream))
+
+    return "".join(parts) if parts else colorize(text, base_style, stream)
+
+
+# --- Commands: a (add), e (edit), i (import), l (list), s (search), p (passwd) ---
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    _, vault_file = get_vault_paths()
+    pw = getpass.getpass(fmt_prompt("Master password: "))
+    data = load_vault(pw, vault_file)
+    records: List[Dict[str, Any]] = data.setdefault("records", [])
+
+    base_name, explicit_idx = split_context_name(args.context)
+    if not base_name:
+        raise ValueError("Context name cannot be empty.")
+
+    existing_same_name = [r for r in records if r["name"] == base_name]
+    if existing_same_name and not args.force and explicit_idx is None:
+        idx_str = next_available_index(records, base_name)
+    elif explicit_idx is not None and not args.force:
+        cand_id = format_record_id(base_name, explicit_idx)
+        if any(r["id"] == cand_id for r in records):
+            idx_str = next_available_index(records, base_name)
+        else:
+            idx_str = explicit_idx
+    elif args.force and existing_same_name:
+        target_rec = find_record(records, args.context) or existing_same_name[-1]
+        idx_str = target_rec["index"]
+        records.remove(target_rec)
+    else:
+        idx_str = explicit_idx or next_available_index(records, base_name)
+
+    rec_id = format_record_id(base_name, idx_str)
+    entries = parse_kv_pairs(args.entries or [])
+
+    if not entries and args.interactive:
+        print(f"{fmt_prompt('Adding entries to context')} {fmt_context(rec_id)} {fmt_meta('(blank key to finish)')}:")
+        while True:
+            k = input(f"  {fmt_key('Key')}: ").strip()
+            if not k:
+                break
+            entries[k] = _prompt_key_value(k)
+
+    new_rec = {
+        "name": base_name,
+        "index": idx_str,
+        "id": rec_id,
+        "entries": entries,
+    }
+    records.append(new_rec)
+    data["records"] = assign_indexed_context_names(records)
+
+    if data.get("active") is None or args.use:
+        data["active"] = rec_id
+
+    sorted_data = sort_store(data)
+    saved = save_vault(sorted_data, pw)
+    print(
+        f"{fmt_success('Added context')} {fmt_context(rec_id)} "
+        f"{fmt_meta(f'({len(entries)} entries)')} -> {fmt_path(saved)}"
+    )
+
+
+def cmd_edit(args: argparse.Namespace) -> None:
+    _, vault_file = get_vault_paths()
+    pw = getpass.getpass(fmt_prompt("Master password: "))
+    data = load_vault(pw, vault_file)
+
+    if getattr(args, "micro", False):
+        saved = edit_vault_in_micro(data, pw, vault_file)
+        print(f"{fmt_success('Saved encrypted vault via micro')} -> {fmt_path(saved)}")
+        return
+
+    records: List[Dict[str, Any]] = data.setdefault("records", [])
+    rec = resolve_active_record(data, args.context)
+    if rec is None:
+        raise ValueError("Specify a valid context index/name (e.g., `crec e 001` or `crec e gmail.com[001]`) or use `crec e --micro`.")
+
+    entries: Dict[str, str] = rec.setdefault("entries", {})
+
+    for k, v in parse_kv_pairs(args.set_entries or []).items():
+        entries[k] = v
+
+    for k in args.prompt_key or []:
+        entries[k] = _prompt_key_value(k, rec["id"])
+
+    for k in args.remove_key or []:
+        if k not in entries:
+            raise ValueError(f"Key '{k}' not found in context '{rec['id']}'.")
+        del entries[k]
+
+    if args.rename:
+        new_base, new_idx = split_context_name(args.rename)
+        if not new_base:
+            raise ValueError("New context name cannot be empty.")
+        old_id = rec["id"]
+        rec["name"] = new_base
+        rec["index"] = new_idx or next_available_index([r for r in records if r is not rec], new_base)
+        rec["id"] = format_record_id(rec["name"], rec["index"])
+        data["records"] = assign_indexed_context_names(records)
+        if data.get("active") == old_id:
+            data["active"] = rec["id"]
+
+    if args.use:
+        data["active"] = rec["id"]
+
+    if not any([args.set_entries, args.prompt_key, args.remove_key, args.rename, args.use]):
+        picker_num = str(rec.get("num") or "001")
+        print(
+            f"{fmt_prompt('Editing context')} {fmt_picker(f'[{picker_num}]')} {fmt_context(rec['id'])}. "
+            f"{fmt_meta('Commands: [s]et k:v, [p]rompt key, [d]el key, [r]ename, [u]se active, [m]icro editor, [q]uit')}"
+        )
+        while True:
+            action = input(f"({fmt_context(rec['id'])}) {fmt_active('>')} ").strip()
+            if not action or action.lower() in {"q", "quit", "exit"}:
+                break
+            parts = action.split(maxsplit=1)
+            cmd = parts[0].lower()
+            rest = parts[1] if len(parts) > 1 else ""
+            if cmd in {"s", "set"}:
+                kv = parse_kv_pairs([rest])
+                entries.update(kv)
+                print(f"  {fmt_success('Updated.')}")
+            elif cmd in {"p", "prompt"}:
+                key_name = rest.strip()
+                if key_name:
+                    entries[key_name] = _prompt_key_value(key_name)
+                    print(f"  {fmt_success('Set.')}")
+            elif cmd in {"d", "del", "rm"}:
+                key_name = rest.strip()
+                if key_name in entries:
+                    del entries[key_name]
+                    print(f"  {fmt_success('Removed.')}")
+                else:
+                    print(f"  {fmt_error('Key not found.')}")
+            elif cmd in {"r", "rename"}:
+                new_base, new_idx = split_context_name(rest)
+                if new_base:
+                    old_id = rec["id"]
+                    rec["name"] = new_base
+                    rec["index"] = new_idx or next_available_index([r for r in records if r is not rec], new_base)
+                    rec["id"] = format_record_id(rec["name"], rec["index"])
+                    data["records"] = assign_indexed_context_names(records)
+                    if data.get("active") == old_id:
+                        data["active"] = rec["id"]
+                    print(f"  {fmt_success('Renamed to')} {fmt_context(rec['id'])}.")
+            elif cmd in {"u", "use"}:
+                data["active"] = rec["id"]
+                print(f"  {fmt_success('Active context set to')} {fmt_context(rec['id'])}.")
+            elif cmd in {"m", "micro"}:
+                saved = edit_vault_in_micro(sort_store(data), pw, vault_file)
+                print(f"  {fmt_success('Saved via micro')} -> {fmt_path(saved)}")
+                return
+            else:
+                print(f"  {fmt_error('Unknown action.')} {fmt_meta('Use s, p, d, r, u, m, or q.')}")
+
+    sorted_data = sort_store(data)
+    saved = save_vault(sorted_data, pw)
+    updated_rec = find_record(sorted_data.get("records", []), rec["id"]) or rec
+    entry_count = len(updated_rec["entries"])
+    print(
+        f"{fmt_success('Saved context')} {fmt_context(updated_rec['id'])} "
+        f"{fmt_meta(f'({entry_count} entries)')} -> {fmt_path(saved)}"
+    )
+
+
+def cmd_import(args: argparse.Namespace) -> None:
+    json_path = Path(os.path.expandvars(args.file)).expanduser()
+    if not json_path.is_absolute():
+        cwd_candidate = (Path.cwd() / json_path).resolve()
+        script_candidate = (get_script_dir() / json_path).resolve()
+        if cwd_candidate.exists():
+            json_path = cwd_candidate
+        elif script_candidate.exists():
+            json_path = script_candidate
+        else:
+            json_path = cwd_candidate
+    else:
+        json_path = json_path.resolve()
+
+    if not json_path.exists() or not json_path.is_file():
+        raise ValueError(f"JSON file not found: {json_path}")
+
+    raw_json = json_path.read_text(encoding="utf-8")
+    imported_items = parse_json_import(raw_json)
+
+    _, vault_file = get_vault_paths()
+    pw = getpass.getpass(fmt_prompt("Master password: "))
+    data = load_vault(pw, vault_file)
+    records: List[Dict[str, Any]] = data.setdefault("records", [])
+
+    imported_ids: List[str] = []
+
+    for base_name, explicit_idx, entries in imported_items:
+        existing_same_name = [r for r in records if r["name"] == base_name]
+
+        if args.force and existing_same_name:
+            if explicit_idx is not None:
+                target_id = format_record_id(base_name, explicit_idx)
+                target_rec = next((r for r in records if r["id"] == target_id), existing_same_name[-1])
+            else:
+                target_rec = existing_same_name[-1]
+            idx_str = target_rec["index"]
+            records.remove(target_rec)
+        elif explicit_idx is not None:
+            cand_id = format_record_id(base_name, explicit_idx)
+            if any(r["id"] == cand_id for r in records):
+                idx_str = next_available_index(records, base_name)
+            else:
+                idx_str = explicit_idx
+        else:
+            idx_str = next_available_index(records, base_name)
+
+        rec_id = format_record_id(base_name, idx_str)
+        records.append({
+            "name": base_name,
+            "index": idx_str,
+            "id": rec_id,
+            "entries": entries,
+        })
+        imported_ids.append(rec_id)
+
+    data["records"] = assign_indexed_context_names(records)
+    sorted_data = sort_store(data)
+
+    if imported_ids:
+        final_last_base, _ = split_context_name(imported_ids[-1])
+        matching_final = [r["id"] for r in sorted_data["records"] if r["name"] == final_last_base]
+        last_final_id = matching_final[-1] if matching_final else None
+        if last_final_id and (sorted_data.get("active") is None or args.use):
+            sorted_data["active"] = last_final_id
+
+    saved = save_vault(sorted_data, pw)
+    print(
+        f"{fmt_success('Imported')} {fmt_value(str(len(imported_items)))} "
+        f"{fmt_meta('contexts from')} {fmt_path(json_path)} -> {fmt_path(saved)}"
+    )
+    for item_id in imported_ids:
+        matched_rec = find_record(sorted_data.get("records", []), item_id)
+        num_str = matched_rec.get("num", "001") if matched_rec else "001"
+        print(f"  {fmt_picker(f'[{num_str}]')} {fmt_active('+')} {fmt_context(item_id)}")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    _, vault_file = get_vault_paths()
+    pw = getpass.getpass(fmt_prompt("Master password: "))
+    data = load_vault(pw, vault_file)
+    records: List[Dict[str, Any]] = data.get("records", [])
+    active = data.get("active")
+
+    if not records:
+        print(fmt_meta("No contexts found."))
+        return
+
+    for idx_pos, rec in enumerate(records, start=1):
+        picker_num = str(rec.get("num") or format_picker_num(idx_pos))
+        marker = fmt_active("*") if rec["id"] == active else " "
+        entries = rec.get("entries") or {}
+        print(
+            f"{marker} {fmt_picker(f'[{picker_num}]')} {fmt_meta('context:')}{fmt_context(rec['id'])} "
+            f"{fmt_meta(f'({len(entries)} keys)')}"
+        )
+        if args.all or args.keys:
+            for k, v in entries.items():
+                if args.all:
+                    raw_val = str(v)
+                    if is_secret_key(k) and not args.show:
+                        val_display = fmt_secret("********")
+                    else:
+                        val_display = fmt_value(_format_value(raw_val))
+                    print(f"      {fmt_key(k)}{fmt_meta(':')}{val_display}")
+                else:
+                    print(f"      {fmt_key(k)}")
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    _, vault_file = get_vault_paths()
+    pw = getpass.getpass(fmt_prompt("Master password: "))
+    data = load_vault(pw, vault_file)
+    records: List[Dict[str, Any]] = data.get("records", [])
+    active = data.get("active")
+
+    if args.query is None:
+        if not records:
+            raise ValueError("No contexts found. Add a context first with `crec a`.")
+        print(fmt_prompt("Select a context to edit in micro:"))
+        for idx, rec in enumerate(records, start=1):
+            marker = fmt_active("*") if rec["id"] == active else " "
+            print(f"{marker} {fmt_picker(format_picker_num(idx))} {fmt_context(rec['id'])}")
+        choice = input(fmt_prompt("Context number, name, or ID (blank to cancel): ")).strip()
+        if not choice:
+            print(fmt_meta("Cancelled."))
+            return
+        record = resolve_active_record(data, choice)
+        if record is None:
+            raise ValueError(f"Context not found: {choice}")
+        saved = edit_record_in_micro(data, pw, vault_file, record)
+        print(f"{fmt_success('Saved context via micro')} -> {fmt_path(saved)}")
+        return
+
+    query = args.query
+    needle = query if args.case_sensitive else query.lower()
+
+    def match(text: str) -> bool:
+        hay = text if args.case_sensitive else text.lower()
+        return needle in hay
+
+    matched_contexts: List[Tuple[int, Dict[str, Any], bool, set[str], set[str]]] = []
+
+    for idx_pos, rec in enumerate(records, start=1):
+        rec_id = rec["id"]
+        entries = rec.get("entries") or {}
+        ctx_matched = False if (args.keys_only or args.values_only) else (match(rec_id) or match(rec["name"]))
+
+        matched_keys: set[str] = set()
+        matched_vals: set[str] = set()
+
+        for k, raw_v in entries.items():
+            v = str(raw_v)
+            formatted_v = _format_value(v)
+            k_hit = match(k)
+            v_hit = match(v) or match(formatted_v)
+
+            if args.keys_only:
+                if k_hit:
+                    matched_keys.add(k)
+            elif args.values_only:
+                if v_hit:
+                    matched_vals.add(k)
+            else:
+                if k_hit:
+                    matched_keys.add(k)
+                if v_hit:
+                    matched_vals.add(k)
+
+        if ctx_matched or matched_keys or matched_vals:
+            matched_contexts.append((idx_pos, rec, ctx_matched, matched_keys, matched_vals))
+
+    if not matched_contexts:
+        print(f"{fmt_error('No matches found for')} {fmt_value(repr(query))}.")
+        return
+
+    for block_i, (idx_pos, rec, ctx_matched, matched_keys, matched_vals) in enumerate(matched_contexts):
+        if block_i > 0:
+            print()
+
+        picker_num = str(rec.get("num") or format_picker_num(idx_pos))
+        marker = fmt_active("*") if rec["id"] == active else " "
+        rec_id = rec["id"]
+        entries = rec.get("entries") or {}
+
+        ctx_display = (
+            _highlight_text(rec_id, query, args.case_sensitive, C_CONTEXT)
+            if ctx_matched
+            else fmt_context(rec_id)
+        )
+
+        reasons: List[str] = []
+        if ctx_matched:
+            reasons.append("context")
+        if matched_keys:
+            reasons.append("key")
+        if matched_vals:
+            reasons.append("value")
+        reasons_joined = ",".join(reasons)
+        reason_tag = f"  {fmt_meta(f'({reasons_joined})')}" if reasons else ""
+
+        print(f"{marker} {fmt_picker(f'[{picker_num}]')} {fmt_meta('context:')}{ctx_display}{reason_tag}")
+
+        for k, raw_v in entries.items():
+            v = str(raw_v)
+            formatted_v = _format_value(v)
+            key_display = (
+                _highlight_text(k, query, args.case_sensitive, C_KEY)
+                if k in matched_keys
+                else fmt_key(k)
+            )
+
+            if is_secret_key(k):
+                if k in matched_vals:
+                    val_display = _highlight_text(formatted_v, query, args.case_sensitive, C_VALUE)
+                elif args.show:
+                    val_display = fmt_value(formatted_v)
+                else:
+                    val_display = fmt_secret("********")
+            else:
+                if k in matched_vals:
+                    val_display = _highlight_text(formatted_v, query, args.case_sensitive, C_VALUE)
+                else:
+                    val_display = fmt_value(formatted_v)
+
+            print(f"      {key_display}{fmt_meta(':')}{val_display}")
+
+
+def cmd_passwd(args: argparse.Namespace) -> None:
+    _, vault_file = get_vault_paths()
+    if not vault_file.exists():
+        raise ValueError(f"Vault file not found at {vault_file}. Add a context first with `crec a`.")
+
+    old_pw = getpass.getpass(fmt_prompt("Current master password: "))
+    data = load_vault(old_pw, vault_file)
+
+    new_pw = getpass.getpass(fmt_prompt("New master password: "))
+    if not new_pw:
+        raise ValueError("New master password cannot be empty.")
+
+    confirm_pw = getpass.getpass(fmt_prompt("Confirm new master password: "))
+    if new_pw != confirm_pw:
+        raise ValueError("New master passwords do not match. Aborted.")
+
+    saved = save_vault(sort_store(data), new_pw)
+    print(f"{fmt_success('Master password updated and vault re-encrypted')} -> {fmt_path(saved)}")
+
+
+def print_usage(script_name: str) -> None:
+    _, vault_file = get_vault_paths()
+    print(
+        f"{fmt_context(script_name)} {fmt_meta('— Context-aware encrypted credential manager (Windows & Termux)')}\n"
+        f"{fmt_key('Vault file:')} {fmt_path(vault_file)}\n\n"
+        f"{fmt_prompt('Syntaxes:')}\n"
+        f"  {fmt_value(f'{script_name} a <context> [key:val ...] [-i] [-u] [-f]')}\n"
+        f"      {fmt_meta('Add a context (auto-appends [001], [002], [003] when duplicate context names exist).')}\n\n"
+        f"  {fmt_value(f'{script_name} e [001|context] [-s KEY:VAL ...] [-p KEY ...] [-d KEY ...] [-r NEW_NAME] [-u] [-m]')}\n"
+        f"      {fmt_meta('Edit a context by 3-digit picker number, context name, or ID (or use -m for `micro`).')}\n\n"
+        f"  {fmt_value(f'{script_name} i <file.json> [-u] [-f]')}\n"
+        f"      {fmt_meta('Import contexts from a .json file.')}\n\n"
+        f"  {fmt_value(f'{script_name} l [-k | -a] [--show]')}\n"
+        f"      {fmt_meta('List contexts with 3-digit picker index (* marks active), optionally showing keys (-k) or keys & values (-a).')}\n\n"
+        f"  {fmt_value(f'{script_name} s [<query>] [-k | -v] [--show] [--case-sensitive]')}\n"
+        f"      {fmt_meta('Search across contexts, keys, and values (highlights matches in red and prints full context).')}\n\n"
+        f"  {fmt_value(f'{script_name} p')}\n"
+        f"      {fmt_meta('Change the vault master password.')}\n\n"
+        f"{fmt_prompt('Examples:')}\n"
+        f"  {fmt_value(f'{script_name} a gmail.com email:sogood@gmail.com password:sogood.ps -u')}\n"
+        f"  {fmt_value(f'{script_name} a github email:gitimail@gmail.com password:yespass')}\n"
+        f"  {fmt_value(f'{script_name} i creds.json')}\n"
+        f"  {fmt_value(f'{script_name} e 001 -u')}\n"
+        f"  {fmt_value(f'{script_name} e --micro')}\n"
+        f"  {fmt_value(f'{script_name} l -a')}\n"
+        f"  {fmt_value(f'{script_name} s gmail.com')}\n"
+        f"  {fmt_value(f'{script_name} p')}"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    script_name = get_script_basename()
+    parser = argparse.ArgumentParser(
+        prog=script_name,
+        description="Context-aware encrypted credential manager (Windows & Termux)",
+    )
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_add = sub.add_parser("a", help="Add a context (and optional key:value entries)")
+    p_add.add_argument("context", help="Name of the context to add")
+    p_add.add_argument("entries", nargs="*", help="Optional key:value pairs")
+    p_add.add_argument("-i", "--interactive", action="store_true", help="Prompt interactively for keys & values")
+    p_add.add_argument("-u", "--use", action="store_true", help="Set as active context")
+    p_add.add_argument("-f", "--force", action="store_true", help="Overwrite existing context")
+    p_add.set_defaults(func=cmd_add)
+
+    p_edit = sub.add_parser("e", help="Edit a context")
+    p_edit.add_argument("context", nargs="?", help="3-digit picker index (e.g. 001), context name, or id (e.g. gmail.com[001])")
+    p_edit.add_argument("-s", "--set", dest="set_entries", action="append", metavar="KEY:VAL", help="Set or update key:value")
+    p_edit.add_argument("-p", "--prompt-key", action="append", metavar="KEY", help="Prompt value for KEY")
+    p_edit.add_argument("-d", "--remove-key", action="append", metavar="KEY", help="Delete KEY from context")
+    p_edit.add_argument("-r", "--rename", metavar="NEW_NAME", help="Rename the context")
+    p_edit.add_argument("-u", "--use", action="store_true", help="Set as active context")
+    p_edit.add_argument("-m", "--micro", action="store_true", help="Open vault in `micro` editor")
+    p_edit.set_defaults(func=cmd_edit)
+
+    p_import = sub.add_parser("i", help="Import contexts from a .json file")
+    p_import.add_argument("file", help="Path to the .json file to import")
+    p_import.add_argument("-u", "--use", action="store_true", help="Set last imported context as active")
+    p_import.add_argument("-f", "--force", action="store_true", help="Overwrite existing matching context")
+    p_import.set_defaults(func=cmd_import)
+
+    p_list = sub.add_parser("l", help="List contexts")
+    p_list.add_argument("-k", "--keys", action="store_true", help="Show key names under each context")
+    p_list.add_argument("-a", "--all", action="store_true", help="Show keys and values under each context")
+    p_list.add_argument("--show", action="store_true", help="Reveal password values when using -a")
+    p_list.set_defaults(func=cmd_list)
+
+    p_search = sub.add_parser("s", help="Search contexts, keys, and values")
+    p_search.add_argument("query", nargs="?", help="Search term; omit it to select and edit one context in `micro`")
+    p_search.add_argument("-k", "--keys-only", action="store_true", help="Search only key names")
+    p_search.add_argument("-v", "--values-only", action="store_true", help="Search only values")
+    p_search.add_argument("--show", action="store_true", help="Reveal password values on non-value matches")
+    p_search.add_argument("--case-sensitive", action="store_true", help="Case-sensitive search")
+    p_search.set_defaults(func=cmd_search)
+
+    p_passwd = sub.add_parser("p", help="Change the vault master password")
+    p_passwd.set_defaults(func=cmd_passwd)
+
+    return parser
+
+
+def run_interactive_mode(parser: argparse.ArgumentParser, script_name: str) -> None:
+    print_usage(script_name)
+    print(
+        f"\n{fmt_success('Interactive mode active.')} "
+        f"{fmt_meta('Type a command (e.g. `i creds.json`, `l -k`, `e 001`, `s gmail.com`) or `exit` / `quit` to leave.')}"
+    )
+
+    while True:
+        try:
+            line = input(f"\n{fmt_context(script_name)}{fmt_active('>')} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{fmt_meta('Exiting interactive mode.')}")
+            break
+
+        if not line:
+            continue
+
+        lower = line.lower()
+        if lower in {"exit", "quit", "q"}:
+            print(fmt_meta("Exiting interactive mode."))
+            break
+        if lower in {"help", "h", "?"}:
+            print_usage(script_name)
+            continue
+
+        try:
+            tokens = shlex.split(line, posix=(platform.system() != "Windows"))
+            if tokens and tokens[0] == script_name:
+                tokens = tokens[1:]
+            if not tokens:
+                continue
+            args = parser.parse_args(tokens)
+            args.func(args)
+        except SystemExit:
+            continue
+        except ValueError as exc:
+            print(f"{fmt_error('Error:', sys.stderr)} {fmt_value(str(exc), sys.stderr)}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print(f"\n{fmt_error('Command cancelled.', sys.stderr)}", file=sys.stderr)
+
+
+def main() -> None:
+    script_name = get_script_basename()
+    parser = build_parser()
+
+    if len(sys.argv) <= 1:
+        run_interactive_mode(parser, script_name)
+        return
+
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except ValueError as exc:
+        print(f"{fmt_error('Error:', sys.stderr)} {fmt_value(str(exc), sys.stderr)}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{fmt_error('Cancelled.', sys.stderr)}", file=sys.stderr)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
